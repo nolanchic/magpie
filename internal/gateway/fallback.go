@@ -4064,6 +4064,11 @@ type holdWriter struct {
 	// across two; none yet (0) is the stream's start, which starts a line
 	tail  [holdTail]byte
 	tailN int
+	// endSeen is whether see read the stream's end marker while the agent
+	// had already gone: see doesn't set ended for it — an event written
+	// once it has left reaches nobody (#751) — and Write decides by
+	// whether its own write of that event reaches the connection (#11859)
+	endSeen bool
 	// ctx is the agent's request: a stream's last event written once it
 	// has gone reached nobody, and doesn't make the reply whole (#751)
 	ctx context.Context
@@ -4430,6 +4435,13 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 		if err != nil {
 			return n, err
 		}
+		if h.endSeen {
+			// the agent went away as the stream's end was being handled,
+			// and this write of it reached the connection: the reply was
+			// whole, not a cancel (#11859). A write the connection refused
+			// leaves it as one the agent canceled (#751).
+			h.ended = true
+		}
 		return len(b), nil
 	}
 	if h.stream && int64(h.held.Len()+len(b)) > wholeMost {
@@ -4571,10 +4583,14 @@ const holdTail = 32
 
 // see notes a stream's last event going by. An agent may hang up as soon as
 // it has that — Codex does — and a reply it had whole is not canceled.
+// When the agent has already gone, the end is not set here: whether its
+// event reaches the connection is the write's to tell (Write, #11859), and
+// an event written once it has left reaches nobody (#751).
 func (h *holdWriter) see(b []byte) {
-	if h.ended || h.ctx != nil && h.ctx.Err() != nil {
+	if h.ended {
 		return
 	}
+	gone := h.ctx != nil && h.ctx.Err() != nil
 	// tail and write are read joined; an event's write fits on the stack
 	var stack [1024]byte
 	buf := stack[:0]
@@ -4585,7 +4601,11 @@ func (h *holdWriter) see(b []byte) {
 	if len(buf)+len(b) <= len(stack) {
 		buf = append(buf, b...)
 		if streamEnded(buf) {
-			h.ended = true
+			if gone {
+				h.endSeen = true
+			} else {
+				h.ended = true
+			}
 			return
 		}
 		h.tailN = copy(h.tail[:], buf[len(buf)-min(len(buf), holdTail):])
@@ -4595,7 +4615,11 @@ func (h *holdWriter) see(b []byte) {
 	// far as an end begun in the tail reaches: it was copied whole with
 	// the tail into a buffer of its size
 	if streamEnded(append(buf, b[:holdTail]...)) || streamEnded(b) {
-		h.ended = true
+		if gone {
+			h.endSeen = true
+		} else {
+			h.ended = true
+		}
 		return
 	}
 	h.tailN = copy(h.tail[:], b[len(b)-holdTail:])

@@ -1,10 +1,75 @@
 package gateway
 
 import (
+	"context"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+// TestHoldSeeWritesTheEndTheAgentWasSent: the agent hangs up as the stream's
+// last event is being handled — Codex does — and that event's write reaches
+// the connection, the request archive holds it: the reply was whole, not a
+// cancel (#11859). A stream cut before its end marker is still one the agent
+// canceled (#751): an event written once it has left reaches nobody.
+func TestHoldSeeWritesTheEndTheAgentWasSent(t *testing.T) {
+	// the reply through its last event but the end: the writes went through
+	// while the agent was there
+	start := "event: message_start\ndata: {\"type\":\"message_start\"}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"
+	// the end, whose write the agent hung up within: it is handed over in
+	// pieces, so the marker straddles two writes
+	end := "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+	h := newHoldWriter(httptest.NewRecorder(), true)
+	h.Header().Set("Content-Type", "text/event-stream")
+	h.WriteHeader(http.StatusOK)
+	h.mu.Lock()
+	h.passing = true
+	h.mu.Unlock()
+	for _, chunk := range []string{start} {
+		if _, err := h.Write([]byte(chunk)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.mu.Lock()
+	h.ctx = ctx
+	h.mu.Unlock()
+	for i := 0; i < len(end); i += 7 {
+		if _, err := h.Write([]byte(end[i:min(i+7, len(end))])); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	if !h.ended {
+		t.Fatal("a stream whose end marker was written to the agent is not ended")
+	}
+
+	// the agent left before the end: no end marker ever went by, and the
+	// reply stays a cancel
+	h = newHoldWriter(httptest.NewRecorder(), true)
+	h.WriteHeader(http.StatusOK)
+	h.mu.Lock()
+	h.passing = true
+	h.mu.Unlock()
+	for _, chunk := range []string{start} {
+		if _, err := h.Write([]byte(chunk)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	h.mu.Lock()
+	h.ctx = ctx
+	h.mu.Unlock()
+	if _, err := h.Write([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"more\"}}\n\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if h.ended {
+		t.Error("a stream cut before its end marker is ended")
+	}
+}
 
 // holdSeenSearched is holdWriter.see as it was: each of streamEnds
 // searched for apart, over a copy of the tail and the write.
